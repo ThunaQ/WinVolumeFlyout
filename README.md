@@ -2,7 +2,7 @@
 
 A lightweight, modern Windows 11 volume mixer and media control flyout built with **C# / WPF**. It replaces the limited default Windows 11 volume bar with a fast, per-application audio mixer, live peak meters, output device switcher, and system-wide media controls.
 
-![WinVolumeFlyout Preview](assets/preview.png)
+![WinVolumeFlyout Preview](WinVolumeFlyout/assets/preview.png)
 
 ## Features
 
