@@ -1,22 +1,41 @@
-﻿using System.Windows;
+﻿using System.Runtime.InteropServices;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using WinVolumeFlyout.Helpers;
 using WinVolumeFlyout.Models;
 using WinVolumeFlyout.Services;
 using Color = System.Windows.Media.Color;
 using Brushes = System.Windows.Media.Brushes;
+using Point = System.Windows.Point;
 
 namespace WinVolumeFlyout.Views
 {
     public partial class FlyoutWindow : Window
     {
+        private const int GwlExstyle = -20;
+        private const int WsExToolwindow = 0x00000080;
+        private const int WsExNoactivate = 0x08000000;
+        private const string SettingsRegistryPath = @"SOFTWARE\WinVolumeFlyout";
+        private const string MixerExpandedValueName = "MixerExpanded";
+
         private readonly AudioMixerService _mixerService;
         private readonly MediaSessionService _mediaService;
+        private readonly OutsideClickHook _outsideClickHook;
         private readonly DispatcherTimer _peakTimer;
         private readonly DispatcherTimer _autoHideTimer;
         private bool _isUpdatingMasterUi;
+        private bool _isMixerExpanded;
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
         public FlyoutWindow(AudioMixerService mixerService, MediaSessionService mediaService)
         {
@@ -25,8 +44,14 @@ namespace WinVolumeFlyout.Views
             _mixerService = mixerService;
             _mediaService = mediaService;
 
+            _outsideClickHook = new OutsideClickHook();
+            _outsideClickHook.MouseClicked += OnGlobalMouseClicked;
+
             SessionsList.ItemsSource = _mixerService.Sessions;
+            OutputDevicesList.ItemsSource = _mixerService.OutputDevices;
+
             _mixerService.MasterVolumeChanged += OnSystemMasterVolumeChanged;
+            _mixerService.ActiveDeviceChanged += OnActiveDeviceChanged;
             _mediaService.MediaInfoUpdated += OnMediaInfoUpdated;
 
             _peakTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
@@ -35,31 +60,105 @@ namespace WinVolumeFlyout.Views
             _autoHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5) };
             _autoHideTimer.Tick += (_, _) =>
             {
-                if (!IsMouseOver)
+                if (!IsMouseOver && DeviceListPanel.Visibility != Visibility.Visible)
                     HideFlyout();
             };
 
+            SetMixerExpanded(LoadMixerExpandedPreference(), savePreference: false);
             SyncMasterUi(_mixerService.MasterVolume, _mixerService.IsMasterMuted);
+            UpdateActiveDeviceHeader(_mixerService.OutputDevices.FirstOrDefault(d => d.IsDefault));
+        }
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            int exStyle = GetWindowLong(hwnd, GwlExstyle);
+            SetWindowLong(hwnd, GwlExstyle, exStyle | WsExNoactivate | WsExToolwindow);
         }
 
         public void ShowFlyout()
         {
+            // CS2 gibi özel tam ekran (Exclusive Fullscreen) oyunlarda pencereyi çizme
+            if (FullscreenHelper.IsExclusiveFullscreen())
+                return;
+
             if (!IsVisible)
             {
                 Show();
-                _peakTimer.Start();
+                _outsideClickHook.Start();
+                if (_isMixerExpanded)
+                    _peakTimer.Start();
             }
 
             PositionBottomRight();
-            _autoHideTimer.Stop();
-            _autoHideTimer.Start();
+            ResetHideTimer();
         }
 
         public void HideFlyout()
         {
+            _outsideClickHook.Stop();
             _peakTimer.Stop();
             _autoHideTimer.Stop();
+            SetDeviceDrawerExpanded(false);
             Hide();
+        }
+
+        private void OnGlobalMouseClicked(int screenX, int screenY)
+        {
+            if (!IsVisible) return;
+
+            try
+            {
+                // DPI ölçeklemesini otomatik hesaba katarak tıklamanın pencere içinde olup olmadığını kontrol et
+                Point localPoint = PointFromScreen(new Point(screenX, screenY));
+                bool isInside = localPoint.X >= 0 && localPoint.X <= ActualWidth &&
+                                localPoint.Y >= 0 && localPoint.Y <= ActualHeight;
+
+                if (!isInside)
+                    HideFlyout();
+            }
+            catch
+            {
+                HideFlyout();
+            }
+        }
+
+        private void OnToggleMixerClick(object sender, RoutedEventArgs e)
+        {
+            SetMixerExpanded(!_isMixerExpanded, savePreference: true);
+            ResetHideTimer();
+        }
+
+        private void SetMixerExpanded(bool expanded, bool savePreference)
+        {
+            _isMixerExpanded = expanded;
+            MixerSection.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            MixerChevronRotate.Angle = expanded ? 180 : 0;
+
+            if (IsVisible)
+            {
+                if (expanded)
+                    _peakTimer.Start();
+                else
+                    _peakTimer.Stop();
+            }
+
+            if (savePreference)
+                SaveMixerExpandedPreference(expanded);
+        }
+
+        private static bool LoadMixerExpandedPreference()
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(SettingsRegistryPath, false);
+            object? val = key?.GetValue(MixerExpandedValueName);
+            return val is not int intVal || intVal != 0;
+        }
+
+        private static void SaveMixerExpandedPreference(bool expanded)
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(SettingsRegistryPath, true);
+            key?.SetValue(MixerExpandedValueName, expanded ? 1 : 0, RegistryValueKind.DWord);
         }
 
         private void PositionBottomRight()
@@ -75,7 +174,50 @@ namespace WinVolumeFlyout.Views
                 PositionBottomRight();
         }
 
-        private void OnWindowDeactivated(object sender, EventArgs e) => HideFlyout();
+        private void OnDeviceHeaderClick(object sender, RoutedEventArgs e)
+        {
+            bool willExpand = DeviceListPanel.Visibility != Visibility.Visible;
+            SetDeviceDrawerExpanded(willExpand);
+            ResetHideTimer();
+        }
+
+        private void OnDeviceItemClick(object sender, RoutedEventArgs e)
+        {
+            if (sender is FrameworkElement { Tag: string deviceId })
+            {
+                _mixerService.SwitchOutputDevice(deviceId);
+                SetDeviceDrawerExpanded(false);
+                ResetHideTimer();
+            }
+        }
+
+        private void SetDeviceDrawerExpanded(bool expanded)
+        {
+            DeviceListPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            ChevronRotate.Angle = expanded ? 180 : 0;
+        }
+
+        private void OnActiveDeviceChanged(AudioDeviceItem? device)
+            => Dispatcher.BeginInvoke(() => UpdateActiveDeviceHeader(device));
+
+        private void UpdateActiveDeviceHeader(AudioDeviceItem? device)
+        {
+            if (device == null)
+            {
+                ActiveDeviceNameText.Text = "Ses Çıkış Cihazı Yok";
+                ActiveDeviceIcon.Data = (Geometry)FindResource("IconSpeakerMute");
+                return;
+            }
+
+            ActiveDeviceNameText.Text = device.Name;
+            string iconKey = device.DeviceIconType switch
+            {
+                "Headphones" => "IconHeadphones",
+                "Monitor" => "IconMonitor",
+                _ => "IconSpeakerOn"
+            };
+            ActiveDeviceIcon.Data = (Geometry)FindResource(iconKey);
+        }
 
         private void OnSystemMasterVolumeChanged(float volume, bool isMuted)
             => Dispatcher.BeginInvoke(() => SyncMasterUi(volume, isMuted));
@@ -160,6 +302,12 @@ namespace WinVolumeFlyout.Views
         {
             _autoHideTimer.Stop();
             _autoHideTimer.Start();
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _outsideClickHook.Dispose();
+            base.OnClosed(e);
         }
     }
 }

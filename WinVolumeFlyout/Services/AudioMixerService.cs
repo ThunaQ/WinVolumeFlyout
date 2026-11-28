@@ -28,7 +28,10 @@ namespace WinVolumeFlyout.Services
         private MMDevice? _activeDevice;
 
         public ObservableCollection<AudioSessionItem> Sessions { get; } = new();
+        public ObservableCollection<AudioDeviceItem> OutputDevices { get; } = new();
+
         public event Action<float, bool>? MasterVolumeChanged;
+        public event Action<AudioDeviceItem?>? ActiveDeviceChanged;
 
         public float MasterVolume
         {
@@ -58,6 +61,12 @@ namespace WinVolumeFlyout.Services
             BindDefaultDevice();
         }
 
+        public void SwitchOutputDevice(string deviceId)
+        {
+            if (_activeDevice?.ID == deviceId) return;
+            PolicyConfigClient.SetDefaultOutputDevice(deviceId);
+        }
+
         private void BindDefaultDevice()
         {
             CleanupActiveDevice();
@@ -75,6 +84,62 @@ namespace WinVolumeFlyout.Services
             {
                 // Sistemde aktif ses çıkış cihazı yoksa
             }
+
+            RefreshOutputDevices();
+        }
+
+        public void RefreshOutputDevices()
+        {
+            try
+            {
+                string? activeId = _activeDevice?.ID;
+                var endpoints = _deviceEnumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                var updatedList = new List<AudioDeviceItem>();
+
+                foreach (var device in endpoints)
+                {
+                    using (device)
+                    {
+                        string iconType = DetectDeviceIconType(device);
+                        bool isDefault = device.ID == activeId;
+                        updatedList.Add(new AudioDeviceItem(
+                            device.ID,
+                            device.FriendlyName,
+                            device.DeviceFriendlyName,
+                            iconType,
+                            isDefault));
+                    }
+                }
+
+                Application.Current?.Dispatcher.Invoke(() =>
+                {
+                    OutputDevices.Clear();
+                    foreach (var item in updatedList)
+                        OutputDevices.Add(item);
+
+                    ActiveDeviceChanged?.Invoke(OutputDevices.FirstOrDefault(d => d.IsDefault));
+                });
+            }
+            catch
+            {
+                // Cihaz numaralandırma sırasında anlık donanım değişimi
+            }
+        }
+
+        private static string DetectDeviceIconType(MMDevice device)
+        {
+            string iconPath = device.IconPath ?? string.Empty;
+            string nameLower = device.FriendlyName.ToLowerInvariant();
+
+            if (iconPath.Contains("-3011") || iconPath.Contains("-3015") ||
+                nameLower.Contains("kulaklık") || nameLower.Contains("headphone") || nameLower.Contains("headset"))
+                return "Headphones";
+
+            if (iconPath.Contains("-3017") || nameLower.Contains("hdmi") ||
+                nameLower.Contains("display") || nameLower.Contains("nvidia") || nameLower.Contains("monitor"))
+                return "Monitor";
+
+            return "Speaker";
         }
 
         private void LoadInitialSessions()
@@ -83,15 +148,11 @@ namespace WinVolumeFlyout.Services
 
             var sessionCollection = _activeDevice.AudioSessionManager.Sessions;
             for (int i = 0; i < sessionCollection.Count; i++)
-            {
                 RegisterSession(sessionCollection[i]);
-            }
         }
 
         private void OnNewSessionCreated(object sender, AudioSessionControl newSession)
-        {
-            RegisterSession(newSession);
-        }
+            => RegisterSession(newSession);
 
         private void RegisterSession(AudioSessionControl control)
         {
@@ -136,15 +197,43 @@ namespace WinVolumeFlyout.Services
                 session.RefreshPeakMeter();
         }
 
+        public bool AdjustFocusedAppVolume(uint processId, string? processName, float delta, bool toggleMute)
+        {
+            var target = Sessions.FirstOrDefault(s => s.ProcessId == processId);
+
+            if (target == null && !string.IsNullOrWhiteSpace(processName))
+            {
+                target = Sessions.FirstOrDefault(s =>
+                    string.Equals(s.AppName, processName, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (target == null)
+                return false;
+
+            if (toggleMute)
+            {
+                target.IsMuted = !target.IsMuted;
+            }
+            else
+            {
+                if (target.IsMuted && delta > 0)
+                    target.IsMuted = false;
+
+                target.Volume = Math.Clamp(target.Volume + delta, 0f, 1f);
+            }
+
+            return true;
+        }
+
         public void OnDefaultDeviceChanged(DataFlow flow, Role role, string pwstrDefaultDeviceId)
         {
             if (flow == DataFlow.Render && role == Role.Multimedia)
                 BindDefaultDevice();
         }
 
-        public void OnDeviceStateChanged(string pwstrDeviceId, DeviceState dwNewState) { }
-        public void OnDeviceAdded(string pwstrDeviceId) { }
-        public void OnDeviceRemoved(string pwstrDeviceId) { }
+        public void OnDeviceStateChanged(string pwstrDeviceId, DeviceState dwNewState) => RefreshOutputDevices();
+        public void OnDeviceAdded(string pwstrDeviceId) => RefreshOutputDevices();
+        public void OnDeviceRemoved(string pwstrDeviceId) => RefreshOutputDevices();
         public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
 
         private void CleanupActiveDevice()
@@ -185,20 +274,11 @@ namespace WinVolumeFlyout.Services
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IMMDeviceEnumeratorCom
         {
-            [PreserveSig]
-            int EnumAudioEndpoints(DataFlow dataFlow, DeviceState dwStateMask, out IntPtr ppDevices);
-
-            [PreserveSig]
-            int GetDefaultAudioEndpoint(DataFlow dataFlow, Role role, out IntPtr ppEndpoint);
-
-            [PreserveSig]
-            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IntPtr ppDevice);
-
-            [PreserveSig]
-            int RegisterEndpointNotificationCallback(IMMNotificationClientCom pClient);
-
-            [PreserveSig]
-            int UnregisterEndpointNotificationCallback(IMMNotificationClientCom pClient);
+            [PreserveSig] int EnumAudioEndpoints(DataFlow dataFlow, DeviceState dwStateMask, out IntPtr ppDevices);
+            [PreserveSig] int GetDefaultAudioEndpoint(DataFlow dataFlow, Role role, out IntPtr ppEndpoint);
+            [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IntPtr ppDevice);
+            [PreserveSig] int RegisterEndpointNotificationCallback(IMMNotificationClientCom pClient);
+            [PreserveSig] int UnregisterEndpointNotificationCallback(IMMNotificationClientCom pClient);
         }
     }
 }

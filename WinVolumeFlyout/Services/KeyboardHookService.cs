@@ -17,6 +17,7 @@ namespace WinVolumeFlyout.Services
         private const int WmKeyDown = 0x0100;
         private const int WmSysKeyDown = 0x0104;
 
+        private const int VkMenu = 0x12; // Alt tuşu
         private const int VkVolumeMute = 0xAD;
         private const int VkVolumeDown = 0xAE;
         private const int VkVolumeUp = 0xAF;
@@ -26,7 +27,8 @@ namespace WinVolumeFlyout.Services
         private readonly LowLevelHookDelegate _hookDelegate;
         private IntPtr _hookHandle = IntPtr.Zero;
 
-        public event Action<VolumeKeyAction>? VolumeKeyPressed;
+        // İkinci parametre (bool): Alt tuşuna basılı tutulup tutulmadığını bildirir
+        public event Action<VolumeKeyAction, bool>? VolumeKeyPressed;
 
         public KeyboardHookService()
         {
@@ -60,11 +62,11 @@ namespace WinVolumeFlyout.Services
 
                 if (detectedAction.HasValue)
                 {
-                    // Kancayı bekletmemek için UI işlemini kuyruğa asenkron bırakıyoruz
-                    Application.Current?.Dispatcher.BeginInvoke(() =>
-                        VolumeKeyPressed?.Invoke(detectedAction.Value));
+                    bool isAltPressed = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
 
-                    // 1 döndürmek tuşun Windows'a iletilmesini durdurur (Win11 kutusu açılmaz)
+                    Application.Current?.Dispatcher.BeginInvoke(() =>
+                        VolumeKeyPressed?.Invoke(detectedAction.Value, isAltPressed));
+
                     return (IntPtr)1;
                 }
             }
@@ -90,6 +92,9 @@ namespace WinVolumeFlyout.Services
 
         [DllImport("user32.dll")]
         private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr GetModuleHandle(string? lpModuleName);
